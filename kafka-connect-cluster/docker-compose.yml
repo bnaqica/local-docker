@@ -1,0 +1,192 @@
+# Kafka Connect cluster: 3-broker Kafka (KRaft), Kafka Connect, Kafka UI, Postgres and OpenSearch
+#
+#   docker compose up -d --build   start everything (--build the first time, or after editing connect/Dockerfile)
+#   docker compose down            stop (data is wiped - clean slate each run)
+#
+# Ports are offset from the standalone kafka/, postgres/ and opensearch/ stacks so they can all run at once.
+#
+# Kafka (apps on your machine):  localhost:19092,localhost:19093,localhost:19094
+# Kafka (other containers):      kafka-1..kafka-3:29092
+# Kafka Connect REST API:        http://localhost:8083
+# Kafka UI:                      http://localhost:8086   (topics, consumers and the Connect cluster)
+# Postgres:                      localhost:5433
+# OpenSearch:                    http://localhost:9201
+# OpenSearch Dashboards:         http://localhost:5602
+#
+# Demo pipeline, registered by connect-setup:
+#   Postgres public.customers --(Debezium source)--> topic pg.public.customers --(OpenSearch sink)--> index customers
+
+x-kafka-env: &kafka-env
+  # Every node must share the same cluster id (any base64 UUID; generate with kafka-storage.sh random-uuid)
+  CLUSTER_ID: kcc0Qm9ZTqyX8vJk2fH3wA
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:29093,2@kafka-2:29093,3@kafka-3:29093
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  # PLAINTEXT      -> other containers (kafka-N:29092)
+  # PLAINTEXT_HOST -> apps on your machine (localhost:1909x)
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  # Internal topics: 3 replicas, still writable with one broker down
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  # Connect creates its own internal topics, and connectors create theirs through topic.creation.*
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+
+x-kafka-node: &kafka-node
+  image: apache/kafka:4.3.2
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+    interval: 5s
+    timeout: 10s
+    retries: 20
+    start_period: 10s
+
+services:
+  kafka-1:
+    <<: *kafka-node
+    container_name: bnaqica-kcc-kafka-1
+    ports:
+      - "19092:19092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: PLAINTEXT://:29092,PLAINTEXT_HOST://:19092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:29092,PLAINTEXT_HOST://localhost:19092
+
+  kafka-2:
+    <<: *kafka-node
+    container_name: bnaqica-kcc-kafka-2
+    ports:
+      - "19093:19093"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: PLAINTEXT://:29092,PLAINTEXT_HOST://:19093,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:29092,PLAINTEXT_HOST://localhost:19093
+
+  kafka-3:
+    <<: *kafka-node
+    container_name: bnaqica-kcc-kafka-3
+    ports:
+      - "19094:19094"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: PLAINTEXT://:29092,PLAINTEXT_HOST://:19094,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:29092,PLAINTEXT_HOST://localhost:19094
+
+  # Debezium's Connect image (all Debezium source connectors + the Debezium JDBC sink)
+  # plus the Aiven OpenSearch sink, added in connect/Dockerfile.
+  kafka-connect:
+    container_name: bnaqica-kcc-kafka-connect
+    build: ./connect
+    image: bnaqica/kafka-connect:local
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    environment:
+      BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      # Workers with the same GROUP_ID form one Connect cluster and share these three topics
+      GROUP_ID: local-connect-cluster
+      CONFIG_STORAGE_TOPIC: _connect-configs
+      OFFSET_STORAGE_TOPIC: _connect-offsets
+      STATUS_STORAGE_TOPIC: _connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      ADVERTISED_HOST_NAME: kafka-connect
+      # Plain JSON (no embedded schema) so messages are readable in Kafka UI and land in OpenSearch as-is
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xms256m -Xmx1g"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+  # One-shot container: registers every connectors/*.json with Connect, then exits.
+  connect-setup:
+    container_name: bnaqica-kcc-connect-setup
+    image: curlimages/curl:8.11.1
+    depends_on:
+      kafka-connect: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      opensearch: { condition: service_healthy }
+    volumes:
+      - ./register-connectors.sh:/register-connectors.sh:ro
+      - ./connectors:/connectors:ro
+    entrypoint: ["/bin/sh", "/register-connectors.sh"]
+    restart: "no"
+
+  kafka-ui:
+    container_name: bnaqica-kcc-kafka-ui
+    image: kafbat/kafka-ui:v1.5.0
+    ports:
+      - "8086:8080"
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: kafka-connect-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: local-connect-cluster
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+      DYNAMIC_CONFIG_ENABLED: "true"
+
+  postgres:
+    container_name: bnaqica-kcc-postgres
+    image: postgres:17-alpine
+    ports:
+      - "5433:5432"
+    # Debezium reads the write-ahead log through logical replication
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: local
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U connect_demo_local -d connect_demo_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  opensearch:
+    container_name: bnaqica-kcc-opensearch
+    image: opensearchproject/opensearch:3.9.0
+    ports:
+      - "9201:9200"
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      # Local only: plain HTTP, no username/password
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  opensearch-dashboards:
+    container_name: bnaqica-kcc-opensearch-dashboards
+    image: opensearchproject/opensearch-dashboards:3.9.0
+    ports:
+      - "5602:5601"
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    depends_on:
+      opensearch: { condition: service_healthy }

@@ -1,0 +1,17 @@
+{
+  "name": "opensearch-customers-sink",
+  "config": {
+    "connector.class": "io.aiven.kafka.connect.opensearch.OpensearchSinkConnector",
+    "connection.url": "http://opensearch:9200",
+    "topics": "pg.public.customers",
+
+    "key.ignore": "false",
+    "schema.ignore": "true",
+    "behavior.on.null.values": "delete",
+
+    "transforms": "index",
+    "transforms.index.type": "org.apache.kafka.connect.transforms.RegexRouter",
+    "transforms.index.regex": "pg\\.public\\.(.*)",
+    "transforms.index.replacement": "$1"
+  }
+}

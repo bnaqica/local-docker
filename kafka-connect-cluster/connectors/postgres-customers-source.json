@@ -1,0 +1,28 @@
+{
+  "name": "postgres-customers-source",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "connect_demo_local",
+    "database.password": "local",
+    "database.dbname": "connect_demo_db",
+    "plugin.name": "pgoutput",
+    "publication.autocreate.mode": "filtered",
+    "slot.name": "customers_slot",
+    "topic.prefix": "pg",
+    "table.include.list": "public.customers",
+
+    "topic.creation.default.partitions": "3",
+    "topic.creation.default.replication.factor": "3",
+
+    "time.precision.mode": "connect",
+    "decimal.handling.mode": "string",
+
+    "transforms": "unwrap,key",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.delete.tombstone.handling.mode": "tombstone",
+    "transforms.key.type": "org.apache.kafka.connect.transforms.ExtractField$Key",
+    "transforms.key.field": "id"
+  }
+}
